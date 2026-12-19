@@ -33,6 +33,23 @@ lead()     { cfg '.lead // empty'; }
 lane_exists() { [ "$(jq -r --arg l "$1" '.lanes[$l] != null' "$CFG" 2>/dev/null)" = "true" ]; }
 lane_paths()  { jq -r --arg l "$1" '.lanes[$l].paths // [] | join(", ")' "$CFG" 2>/dev/null; }
 has_remote()  { git remote get-url origin >/dev/null 2>&1; }
+# gh_read <gh args>: a read-only gh call with a time limit, so a hung GitHub request can't stall a hook or a
+# heartbeat tick (kit-feedback #30). HACK_GH_TIMEOUT seconds, default 10. Done in perl, because macOS has no
+# `timeout`: gh runs in its own process group, and when time is up the whole group is killed (so nothing it
+# started holds the output pipe open) and the call fails with 124, like any other failed gh call.
+# Only for reads: a write cut off halfway could leave an issue or PR half made.
+gh_read() {
+  if command -v perl >/dev/null 2>&1; then
+    perl -e '
+      $s = shift; $p = fork; defined $p or exit 127;
+      if (!$p) { setpgrp(0, 0); exec @ARGV or exit 127 }
+      $SIG{ALRM} = sub { kill "KILL", -$p; kill "KILL", $p; exit 124 };
+      alarm $s; waitpid($p, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)
+    ' "${HACK_GH_TIMEOUT:-10}" gh "$@"
+  else
+    gh "$@"
+  fi
+}
 current_branch() { git symbolic-ref --quiet --short HEAD 2>/dev/null; }
 in_git_op() {
   local g; g="$(git rev-parse --git-dir 2>/dev/null)" || return 1
@@ -41,7 +58,7 @@ in_git_op() {
 repo_slug() {
   mkdir -p "$STATE"
   if [ ! -s "$STATE/repo" ]; then
-    gh repo view --json nameWithOwner -q .nameWithOwner > "$STATE/repo" 2>/dev/null || { rm -f "$STATE/repo"; return 1; }
+    gh_read repo view --json nameWithOwner -q .nameWithOwner > "$STATE/repo" 2>/dev/null || { rm -f "$STATE/repo"; return 1; }
   fi
   cat "$STATE/repo"
 }
@@ -198,7 +215,7 @@ cmd_inbox() {
   if [ "$all" = 0 ] && [ -z "$since" ]; then echo "$now" > "$STATE/inbox_since"; return 0; fi
   if [ "$all" = 1 ]; then
     local open
-    open="$(gh issue list --repo "$repo" --state open --limit 60 --json number,title,labels,assignees 2>/dev/null \
+    open="$(gh_read issue list --repo "$repo" --state open --limit 60 --json number,title,labels,assignees 2>/dev/null \
       | jq -r --arg lane "$lane" '
         map(select([.labels[].name] | (index("lane:" + $lane) != null) or (index("broadcast") != null)))
         | sort_by(.number) | .[]
@@ -214,8 +231,8 @@ cmd_inbox() {
   fi
 
   local t1="$STATE/.issues.json" t2="$STATE/.comments.json" out
-  gh api "repos/$repo/issues?state=all&since=$since&per_page=100" > "$t1" 2>/dev/null || return 0
-  gh api "repos/$repo/issues/comments?since=$since&per_page=100" > "$t2" 2>/dev/null || return 0
+  gh_read api "repos/$repo/issues?state=all&since=$since&per_page=100" > "$t1" 2>/dev/null || return 0
+  gh_read api "repos/$repo/issues/comments?since=$since&per_page=100" > "$t2" 2>/dev/null || return 0
   out="$(jq -rn --slurpfile i "$t1" --slurpfile c "$t2" --arg me "$me" --arg lane "$lane" --arg since "$since" '
     def mine: ([.labels[].name] | (index("lane:" + $lane) != null) or (index("broadcast") != null))
               or (.user.login == $me) or ([.assignees[].login] | index($me) != null);
@@ -446,7 +463,7 @@ cmd_status() {
   jq -r '.lanes | to_entries[] | "  \(.key)  @\(.value.owner // "" | if . == "" then "unassigned" else . end)  [\(.value.paths | join(", "))]  \(.value.mission // "")"' "$CFG"
   if has_remote && command -v gh >/dev/null 2>&1; then
     echo "Open tickets per lane:"
-    gh issue list --state open --limit 200 --json labels 2>/dev/null \
+    gh_read issue list --state open --limit 200 --json labels 2>/dev/null \
       | jq -r '[.[].labels[].name | select(startswith("lane:"))] | group_by(.) | map("  \(.[0]): \(length)") | .[]' 2>/dev/null
   fi
 }
@@ -454,19 +471,49 @@ cmd_status() {
 # ───────────────────────────── orchestration ─────────────────────────────
 
 # queue: my lane's open tickets, grouped by what should happen to them.
+# A ready-for-agent ticket whose "Blocked by" names a ticket that is still open is listed under BLOCKED,
+# not READY, so the orchestrator never hands a worker a ticket before what it builds on exists.
 cmd_queue() {
   local lane repo; lane="$(my_lane)"; [ -n "$lane" ] || die "no lane set"
   repo="$(repo_slug)" || die "no GitHub repo"
-  gh issue list --repo "$repo" --state open --limit 100 --label "lane:$lane" --json number,title,labels,assignees 2>/dev/null | jq -r '
+  gh_read issue list --repo "$repo" --state open --limit 300 --json number,title,labels,assignees,body 2>/dev/null \
+    | cmd_queue_render "$lane"
+}
+# cmd_queue_render <lane>: stdin is `gh issue list --json number,title,labels,assignees,body` for ALL open
+# issues (so a blocker's state is known). Split out so it can be tested without GitHub.
+cmd_queue_render() {
+  jq -r --arg lane "$1" '
     def line: "  #\(.number) \(.title)  [\([.labels[].name | select(startswith("P"))] | join(","))]\(if (.assignees|length) > 0 then "  → @" + ([.assignees[].login] | join(",@")) else "" end)";
     def has($l): [.labels[].name] | index($l) != null;
-    map(select(has("spec")|not))
+    # The ticket numbers named under "Blocked by" that are still open. Two forms: the ticket template'"'"'s
+    # "## Blocked by" section (its first paragraph: the lines below up to a blank line or the next heading)
+    # or an inline "Blocked by: #12, #14" line. Text starting with "None" names nothing, whatever follows it.
+    def blockers($open):
+      ((.body // "") | gsub("\r"; "") | split("\n")) as $l
+      | (first(range(0; $l | length) | select($l[.] | test("^\\s*(#+\\s*)?[*_]*blocked by\\b"; "i"))) // null) as $i
+      | if $i == null then []
+        else ($l[$i] | sub("^.*?blocked by[*_]*:?"; ""; "i")) as $rest
+          | (if ($rest | test("\\S")) then $rest
+             else $l[$i + 1:]
+               | ((map(test("\\S")) | index(true)) // length) as $s | .[$s:]
+               | ((map(test("^\\s*$") or test("^\\s*#{1,6}\\s")) | index(true)) // length) as $e | .[0:$e] | join(" ")
+             end)
+          | if test("^\\s*[*_]*none\\b"; "i") then []
+            else [scan("#([0-9]+)") | .[0] | tonumber] | unique | map(. as $n | select($open | any(. == $n)))
+            end
+        end;
+    (map(.number)) as $open
+    | map(select(has("lane:" + $lane) and (has("spec")|not)))
+    | map(. + {blocked: blockers($open)})
     | sort_by(([.labels[].name | select(startswith("P"))] | sort | .[0]) // "P9", .number) as $all
-    | ($all | map(select((.assignees|length) == 0 and has("ready-for-agent") and (has("needs-human")|not)))) as $ready
+    | ($all | map(select((.assignees|length) == 0 and has("ready-for-agent") and (has("needs-human")|not)))) as $unclaimed
+    | ($unclaimed | map(select((.blocked|length) == 0))) as $ready
+    | ($unclaimed | map(select((.blocked|length) > 0))) as $blocked
     | ($all | map(select(has("needs-human")))) as $human
     | ($all | map(select((.assignees|length) > 0 and (has("needs-human")|not)))) as $wip
     | ($all | map(select((.assignees|length) == 0 and (has("ready-for-agent")|not) and (has("needs-human")|not)))) as $raw
     | (if ($ready|length) > 0 then "READY for a worker (\($ready|length)):", ($ready[] | line) else empty end),
+      (if ($blocked|length) > 0 then "BLOCKED — waits for an open ticket, do not dispatch (\($blocked|length)):", ($blocked[] | line + "  ⏸ blocked by " + (.blocked | map("#\(.)") | join(", "))) else empty end),
       (if ($wip|length) > 0 then "IN PROGRESS (\($wip|length)):", ($wip[] | line) else empty end),
       (if ($human|length) > 0 then "NEEDS YOU (\($human|length)):", ($human[] | line) else empty end),
       (if ($raw|length) > 0 then "UNSORTED — label ready-for-agent or needs-human (\($raw|length)):", ($raw[] | line) else empty end),
@@ -598,7 +645,7 @@ _Reply on this issue. The requester is stubbing against your CONTRACT meanwhile,
 direction_issue() { # [create]
   local n; n="$(cat "$STATE/direction_issue" 2>/dev/null || true)"
   if [ -z "$n" ]; then
-    n="$(gh issue list --label direction --state open --limit 1 --json number -q '.[0].number' 2>/dev/null || true)"
+    n="$(gh_read issue list --label direction --state open --limit 1 --json number -q '.[0].number' 2>/dev/null || true)"
     if [ -z "$n" ] && [ "${1:-}" = "create" ]; then
       gh label create direction --color 0052cc --description "Direction changes: every agent reads these" --force >/dev/null 2>&1 || true
       gh label create broadcast --color d93f0b --description "Everyone's agent reads this" --force >/dev/null 2>&1 || true
@@ -644,7 +691,7 @@ $details"
 cmd_direction() {
   local k="${1:-3}" n out=""
   if command -v gh >/dev/null 2>&1 && has_remote && n="$(direction_issue)" && [ -n "$n" ]; then
-    out="$(gh issue view "$n" --json comments 2>/dev/null | jq -r --argjson k "$k" '
+    out="$(gh_read issue view "$n" --json comments 2>/dev/null | jq -r --argjson k "$k" '
       [.comments[] | select(.body | startswith("## DIRECTION CHANGE:"))] | reverse | .[0:$k][] | (.body | .[0:600]) + "\n"' 2>/dev/null)" || out=""
   fi
   if [ -z "$out" ] && [ -d docs/decisions ]; then

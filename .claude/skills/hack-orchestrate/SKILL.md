@@ -7,7 +7,7 @@ This chat is the **orchestrator** for one lane. The user talks only to you: they
 
 ## The loop
 
-1. **Look at the queue**: `scripts/hack queue`. It groups your lane's open tickets into READY (labelled `ready-for-agent`, unclaimed), IN PROGRESS, NEEDS YOU (`needs-human`) and UNSORTED.
+1. **Look at the queue**: `scripts/hack queue`. It groups your lane's open tickets into READY (labelled `ready-for-agent`, unclaimed, nothing it is blocked by still open), BLOCKED (the same, but waiting on an open ticket in your lane: never dispatch these), IN PROGRESS, NEEDS YOU (`needs-human`) and UNSORTED.
 2. **Dispatch.** For each READY ticket, highest priority first, start a `lane-worker` subagent in the background with worktree isolation. Claim the ticket as you dispatch it (`gh issue edit <n> --add-assignee @me`), so the queue shows it as in progress straight away. The prompt is short: the ticket number, the lane name, and anything from this conversation the ticket doesn't say. **At most 3 workers running at once.** Don't dispatch two tickets that will obviously edit the same file; run those one after the other.
    - Commit or ship your own uncommitted changes first: a worker's worktree starts from the last commit.
 3. **Keep talking to the user while workers run.** Brainstorm, write tickets, answer questions. Never wait idle and never poll; you are notified when a worker finishes.
