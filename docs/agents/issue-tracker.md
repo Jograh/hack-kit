@@ -28,7 +28,7 @@ There is no separate triage step: whoever writes a ticket gives it `ready-for-ag
 - **Close**: shipping with `scripts/hack ship "msg" --closes <n>` closes it when the PR merges (`dev` is the default branch). To close without code: comment why, then `gh issue close <n>`.
 - **Broadcast to everyone**: comment on the map issue (`gh issue list --label hack:map`).
 - **Sub-issue of the map**: put `Part of #<map>` on the first line of the body, and list it in the map's checklist. (Use native sub-issues if your `gh` supports `--parent`.)
-- **Blocking**: a `Blocked by: #<n>` line in the body, same lane only. Across lanes there is no blocking: build against the other lane's CONTRACT stub.
+- **Blocking**: a `Blocked by: #<n>` line in the body, same lane only. `scripts/hack queue` lists the ticket under BLOCKED, not READY, until every ticket it names is closed. Across lanes there is no blocking: build against the other lane's CONTRACT stub.
 
 ## When a skill says "publish to the issue tracker"
 
